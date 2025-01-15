@@ -5,6 +5,8 @@ import warnings
 import numpy as np
 import pandas as pd
 import torch
+from opacus import PrivacyEngine
+from opacus.optimizers import DPOptimizer
 
 from config import MODEL_DIR, STORAGE_DIR, LOCAL_DIR
 
@@ -95,6 +97,7 @@ class Trainer:
         if args.track_computed_loss:
             computed_losses.append(self.get_all_losses(model, args))
 
+
         t1 = time.time()
         self.scheduler.step()
         acc = (100. * float(correct) / float(total)) if total > 0 else 0.0
@@ -106,6 +109,22 @@ class Trainer:
         self.optimizer = self.get_optimizer(self.training_params, args.lr, args.momentum, args.weight_decay)
         self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(self.optimizer, args.epochs)
 
+        if args.private:
+            privacy_engine = PrivacyEngine()
+            model, optimizer, trainloader = privacy_engine.make_private_with_epsilon(max_grad_norm=10.0, module=model,
+                                                                                     optimizer=self.optimizer,
+                                                                                     data_loader=self.trainloader,
+                                                                                     target_epsilon=8.0,
+                                                                                     target_delta=1e-5,
+                                                                                     epochs=args.epochs)
+
+        if args.clip_norm:
+            self.optimizer = DPOptimizer(
+                optimizer=self.optimizer,
+                noise_multiplier=0.0,
+                max_grad_norm=args.clip_norm,
+                expected_batch_size=args.batchsize,
+            )
 
         # init loss stores
         computed_losses = []

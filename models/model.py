@@ -2,6 +2,7 @@ import os
 from typing import Tuple
 
 import torch
+from opacus.validators import ModuleValidator
 from torch.nn import Module
 from torchvision.models import resnet18, vgg11
 
@@ -20,6 +21,7 @@ class ModelLoader:
     @classmethod
     def _load_resnet18(cls, num_classes: int) -> Tuple[Module, Module]:
         model = resnet18(num_classes=num_classes)
+        model = ModuleValidator.fix(model)
         return model
 
     @classmethod
@@ -37,6 +39,7 @@ class ModelLoader:
     def _load_wide_resnet(cls, num_classes: int) -> Module:
         from models.wide_resnet import WideResNet
         model = WideResNet(28, num_classes, 2)
+        model = ModuleValidator.fix(model)
         return model
     
     @classmethod

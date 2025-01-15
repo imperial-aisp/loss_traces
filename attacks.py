@@ -1,5 +1,6 @@
 import argparse
 import os
+import random
 import sys
 import time
 from dataclasses import dataclass
@@ -11,12 +12,15 @@ import pandas as pd
 import scipy
 from scipy import stats
 import torch
+from sklearn.metrics import roc_auc_score
 from torch.nn import Module
 from torch.utils.data import Subset, DataLoader
 
 from config import MODEL_DIR, STORAGE_DIR
 from data_processing.data_processing import get_no_shuffle_train_loader, get_num_classes
 from models.model import load_model
+
+MODEL_DIR = '/home/joseph/rds/home/trained_models'
 
 @dataclass
 class AttackConfig:
@@ -26,6 +30,7 @@ class AttackConfig:
     arch: str
     dataset: str
     attack: str
+    n_shadows: Optional[int]
     augment: bool =  False
     batchsize: int = 500
     num_workers: int = 8
@@ -300,10 +305,10 @@ class MembershipInferenceAttack:
 
         # Handle file collisions
         fullpath = save_dir / result_name
-        if fullpath.exists():
-            print("RESULTS EXIST BUT NOT OVERWRITING", file=sys.stderr)
-        while fullpath.exists():
-            fullpath = Path(str(fullpath) + "_")
+        # if fullpath.exists():
+        #     print("RESULTS EXIST BUT NOT OVERWRITING", file=sys.stderr)
+        # while fullpath.exists():
+        #     fullpath = Path(str(fullpath) + "_")
 
         # Save results
         results = pd.DataFrame({
@@ -315,7 +320,6 @@ class MembershipInferenceAttack:
         if kwargs:
             extra =  pd.DataFrame(kwargs)
             results = pd.concat([results, extra], axis=1)
-
 
         results.to_csv(fullpath)
 
@@ -383,6 +387,7 @@ class RMIAAttack(MembershipInferenceAttack):
 
         # Save results
         self._save_attack_results(rmia_scores, target_indices, f'rmia_{gamma}')
+        print("Finished training")
 
     def _compute_rmia_scores(self, target_confs: List[float], target_indices: List[int],
                              stats_df: pd.DataFrame, gamma: float) -> List[float]:
@@ -404,7 +409,6 @@ class RMIAAttack(MembershipInferenceAttack):
 
 ## TODO: There are point-calibrated thresholds. So each point has it's own and using roc_auc builtin won't work
 class AttackR(MembershipInferenceAttack):
-    # np.linspace(0, 1, 100)
     def run(self, alphas=np.logspace(-5, 0, 100)):
         """Execute RMIA (Relative Membership Inference Attack)."""
         # Load target model
@@ -417,16 +421,26 @@ class AttackR(MembershipInferenceAttack):
         stats_df = self._load_intermediate_stats("losses")
 
         # Save results
-        for alpha in alphas:
-            # Compute AttackR scores
-            attackr_scores, thresholds, preds = self._compute_attackr_scores(target_confs, target_indices, stats_df, alpha)
-            self._save_attack_results(attackr_scores, target_indices, f'attackr_{alpha}', thresholds=thresholds, preds=preds)
+        attackr_scores, thresholds, preds = self._compute_attackr_scores(target_confs, target_indices, stats_df, 0)
+        self._save_attack_results(attackr_scores, target_indices, f'attackr_perc', thresholds=thresholds, preds=preds)
 
+    @staticmethod
+    def inverse_quantile(data, value):
+        """Inverse of np.quantile with linear interpolation"""
+        data = np.asarray(data)
+        data = np.append(data, 0)
+        data = np.append(data, 1000)
+        sorted_data = np.sort(data)
 
+        # Generate uniform quantiles matching numpy's behavior
+        quantiles = np.linspace(0, 1, len(data))
+
+        # Interpolate to find the quantile for the given value
+        return np.interp(value, sorted_data, quantiles)
 
     @staticmethod
     def calculate_loss_threshold(alpha, distribution):
-        threshold = np.quantile(distribution, q=alpha, interpolation='lower')
+        threshold = np.quantile(distribution, q=alpha, method='lower')
         return threshold
 
     @staticmethod
@@ -461,21 +475,20 @@ class AttackR(MembershipInferenceAttack):
         # for alpha in alphas:
         train_thresholds = []
         train_percs = []
+        preds = []
 
         threshold_func = self.calculate_loss_threshold if alpha < 0.001 else self.linear_itp_threshold_func
 
         out_conf = [[x[0] for x in dists] for k,dists in stats_df['out_conf'].items()]
 
+        """The threshold is the alpha percentile of the point_loss_distribution. Percentile value is already normalised so we good"""
         for point_idx, point_loss_dist in enumerate(out_conf):
-            train_thresholds.append(threshold_func(alpha=alpha, distribution=point_loss_dist))
-            train_percs.append(stats.percentileofscore(point_loss_dist, target_confs[point_idx]))
+            threshold = threshold_func(alpha=alpha, distribution=point_loss_dist)
+            perc = self.inverse_quantile(point_loss_dist, target_confs[point_idx])
+            train_thresholds.append(threshold)
+            train_percs.append(perc)
 
-        preds = []
-        for loss, threshold in zip(target_confs, train_thresholds):
-            if loss <= threshold:
-                preds.append(1)
-            else:
-                preds.append(0)
+            preds.append(1) if target_confs[point_idx] <= threshold else preds.append(0)
 
         return train_percs, train_thresholds, preds
 
@@ -486,6 +499,7 @@ def parse_args() -> AttackConfig:
     parser = argparse.ArgumentParser()
     parser.add_argument('--exp_id', type=str, required=True)
     parser.add_argument('--checkpoint', default=None)
+    parser.add_argument('--n_shadows', default=None)
     parser.add_argument('--arch', type=str)
     parser.add_argument('--dataset', type=str)
     parser.add_argument('--batchsize', type=int, default=500)
@@ -516,6 +530,7 @@ def parse_args() -> AttackConfig:
         arch=args.arch,
         dataset=args.dataset,
         attack=args.attack,
+        n_shadows=args.n_shadows,
         ##TODO: Put back augmentation
         augment=args.augment,
         batchsize=args.batchsize,
@@ -537,7 +552,7 @@ def main():
 
     # Compute intermediate results if they don't exist
     attack.compute_intermediate_results()
-    attack.run()
+    # attack.run()
     # attack.run(alphas=np.logspace(-5, 0, 100))
     # attack.run(alphas=np.linspace(0, 1, 100))
 
