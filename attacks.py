@@ -257,14 +257,14 @@ class MembershipInferenceAttack:
             f = np.var
 
         # Compute statistics
-        if n_shadows >= 64:
-            in_var = [f(confs) for confs in sample_in_confs.values()]
-            out_var = [f(confs) for confs in sample_out_confs.values()]
-        else:
-            global_in_var = f([c for confs in sample_in_confs.values() for c in confs])
-            global_out_var = f([c for confs in sample_out_confs.values() for c in confs])
-            in_var = [global_in_var] * self.dataset_size
-            out_var = [global_out_var] * self.dataset_size
+        # if n_shadows >= 64:
+        #     in_var = [f(confs) for confs in sample_in_confs.values()]
+        #     out_var = [f(confs) for confs in sample_out_confs.values()]
+        # else:
+        global_in_var = f([c for confs in sample_in_confs.values() for c in confs])
+        global_out_var = f([c for confs in sample_out_confs.values() for c in confs])
+        in_var = [global_in_var] * self.dataset_size
+        out_var = [global_out_var] * self.dataset_size
 
         in_means = [np.mean(confs, axis=0) for confs in sample_in_confs.values()]
         out_means = [np.mean(confs, axis=0) for confs in sample_out_confs.values()]
@@ -391,10 +391,10 @@ class MembershipInferenceAttack:
         if self.config.n_shadows:
             fullpath = Path(str(fullpath) + f"_{self.config.n_shadows}")
 
-        if fullpath.exists():
-            print("RESULTS EXIST BUT NOT OVERWRITING", file=sys.stderr)
-        while fullpath.exists():
-            fullpath = Path(str(fullpath) + "_")
+        # if fullpath.exists():
+        #     print("RESULTS EXIST BUT NOT OVERWRITING", file=sys.stderr)
+        # while fullpath.exists():
+        #     fullpath = Path(str(fullpath) + "_")
 
         print("Attack AUC:", metrics.roc_auc_score(bools, scores))
         results.to_csv(fullpath)
@@ -659,7 +659,10 @@ def main():
     else: 
         attack = AttackR(config)
 
+    # if "rn-20" in config.exp_id:
+    attack.compute_intermediate_results()
     attack.run()
+    print('\n==> Finished training')
 
 
 if __name__ == "__main__":

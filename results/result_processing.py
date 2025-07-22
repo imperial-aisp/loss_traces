@@ -10,7 +10,7 @@ from sklearn import metrics
 from matplotlib import pyplot as plt
 from sklearn.metrics import auc, confusion_matrix, roc_auc_score
 
-from config import STORAGE_DIR, MY_STORAGE_DIR
+from config import MODEL_DIR, STORAGE_DIR, MY_STORAGE_DIR
 
 
 def _is_default_index(df: pd.DataFrame) -> bool:
@@ -34,6 +34,7 @@ def get_reduced_data(
         path: str,
         first: Optional[int] = None,
         last: Optional[int] = None,
+        logit_scale: bool = False,
         reduction: Literal['mean', 'slope', 'iqr', 'mid-end', 'delta/mid',
         'reduce-by-x', 'norm1', 'norm2', 'norm3', 'norm4', 'inf'] = None
 ) -> pd.Series:
@@ -74,7 +75,9 @@ def get_reduced_data(
 
     # Select columns based on first and last parameters
     traces = _select_columns(df, first, last)
-
+    if logit_scale:
+        p = np.exp(-traces)
+        traces = np.log(p / ((1 - p)+ 1e-64))
     # Apply the specified reduction method
     return _apply_reduction(traces, reduction)
 
@@ -177,7 +180,7 @@ def get_lira_scores(exp_id: str, target_id: str = 'target', return_full_df=True)
 
 
 def get_attackr_scores(exp_id: str, target_id: str = 'target', return_full_df=False):
-    path = [f for f in glob(f'{MY_STORAGE_DIR}/attackr_perc_scores/{exp_id}_{target_id}')][0]
+    path = f'{MY_STORAGE_DIR}/attackr_scores/{exp_id}_{target_id}'
 
     try:
         data = pd.read_csv(path)
@@ -236,7 +239,7 @@ def plot_attackr_roc(exp_id: str, target_id: str = 'target', alphas=np.logspace(
          print(e)
 
 def get_rmia_scores(exp_id: str, target_id: str = 'target', return_full_df=False):
-    path = [f for f in glob(f'{MY_STORAGE_DIR}/rmia_2.0_scores/{exp_id}_{target_id}')][0]
+    path = f'{MY_STORAGE_DIR}/rmia_2.0_new_scores/{exp_id}_{target_id}'
 
     try:
         df = pd.read_csv(path)

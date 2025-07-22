@@ -5,7 +5,7 @@ import numpy as np
 import torch
 from opacus.validators import ModuleValidator
 
-from data_processing.data_processing import prepare_transform, get_trainset, get_testset, prepare_loaders, \
+from data_processing.data_processing import prepare_ffcv_loaders, prepare_transform, get_trainset, get_testset, prepare_loaders, \
     get_num_classes
 from models.model import load_model
 from trainer import Trainer
@@ -32,9 +32,14 @@ def parse_input():
                         help='target epsilon for DP')
     parser.add_argument('--target_delta', type=float, default=1e-5,
                         help='target delta for DP')
+    parser.add_argument('--scheduler', type=str, default='step', help='scheduler to use')
 
+    parser.add_argument('--use_ffcv', action='store_true', help='Use FFCV for faster data loading')
+    parser.add_argument('--ffcv_workers', type=int, default=8, help='Number of workers for FFCV data loading')
+    parser.add_argument('--ffcv_batches_ahead', type=int, default=0, help='Number of batches to prefetch for FFCV')
 
     parser.add_argument('--augment', action='store_true', help='train with augmentation if available')
+    parser.add_argument('--mirror_all', action='store_true', help='train with mirroring only if available')
     parser.add_argument('--checkpoint', action='store_true')
 
     # For target model training
@@ -87,6 +92,8 @@ def main():
 
     device = "cuda" + args.gpu if torch.cuda.is_available() else "cpu"
     print("DEVICE: ", device)
+    print(f"Augment: {args.augment}, Mirror all: {args.mirror_all}")
+    print(f"Use FFCV: {args.use_ffcv}")
 
     train_transform = prepare_transform(args.dataset, args.arch, args.augment)
     plain_transform = prepare_transform(args.dataset, args.arch)
@@ -107,11 +114,29 @@ def main():
         print('==> Preparing data..')
 
         num_classes = get_num_classes(args.dataset)
-        trainloader, plainloader, testloader = prepare_loaders(train_superset, plain_train_superset, testset,
+        if args.use_ffcv:
+            trainloader, plainloader, testloader = prepare_ffcv_loaders(dataset=train_superset, args=args, num_classes=10)
+        else:
+            trainloader, plainloader, testloader = prepare_loaders(train_superset, plain_train_superset, testset,
                                                                num_classes, args)
 
-        num_training = len(trainloader.dataset)
-        num_test = len(testloader.dataset)
+        # FFCV loaders may not have a .dataset attribute with __len__, so handle both cases
+        def get_loader_length(loader):
+            if hasattr(loader, 'dataset') and hasattr(loader.dataset, '__len__'):
+                return len(loader.dataset)
+            # FFCV loader: try to use .indices or .trained_indices if available
+            if hasattr(loader, 'trained_indices'):
+                return len(loader.trained_indices)
+            if hasattr(loader, 'indices'):
+                return len(loader.indices)
+            # Fallback: try .__len__ on loader itself
+            if hasattr(loader, '__len__'):
+                return len(loader) * loader.batch_size if hasattr(loader, 'batch_size') else len(loader)
+            # As a last resort, return a default (CIFAR10/100 size)
+            return 50000
+
+        num_training = get_loader_length(trainloader)
+        num_test = get_loader_length(testloader)
         print('Training on: ', num_training, 'Testing on: ', num_test)
 
         steps_per_epoch = (num_training // args.batchsize)
@@ -120,7 +145,8 @@ def main():
 
         print('\n==> Initialising the model..', args.checkpoint)
 
-        model = load_model(args.arch, num_classes).to(device)
+        model = load_model(args.arch, num_classes)
+        model = model.to(memory_format=torch.channels_last).cuda(int(args.gpu.split(':')[1]))
 
         if args.clip_norm or args.private or args.track_grad_norms:
             model = ModuleValidator.fix(model)
