@@ -1,4 +1,5 @@
 import os
+import random
 import sys
 from typing import List, Tuple
 
@@ -10,7 +11,7 @@ from torchvision.transforms import transforms
 
 from config import DATA_DIR, MODEL_DIR
 from data_processing.custom_dataset import IndexCIFAR10, IndexCIFAR100, IndexCINIC10, \
-    IndexCIFAR100Coarse, IndexMNIST, IndexRESISC45
+    IndexCIFAR100Coarse, IndexImageNet, IndexMNIST, IndexRESISC45
 # from data_processing.ffcv_utils import get_ffcv_loader, prepare_ffcv_datasets
 
 # FFCV imports (conditional to avoid import errors if not installed)
@@ -169,6 +170,29 @@ def prepare_transform(dataset_name: str, arch: str, augment: bool = False, mirro
             transforms.ToTensor(),
             transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
         ])
+    
+    elif dataset_name == "ImageNet":
+        mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32)
+        std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32)
+        
+        if augment:
+            return transforms.Compose([
+                transforms.RandomResizedCrop(224),
+                transforms.RandomHorizontalFlip(),
+                transforms.ToTensor(),
+                transforms.Normalize(mean, std),
+            ])
+        elif mirror_all:
+            return transforms.Compose([
+                transforms.RandomHorizontalFlip(1),
+                transforms.ToTensor(),
+                transforms.Normalize(mean, std),
+            ])
+
+        return transforms.Compose([
+            transforms.ToTensor(),
+            transforms.Normalize(mean, std),
+        ])
 
     # Unsupported dataset
     raise NotImplementedError(f'Dataset {dataset_name} is not supported')
@@ -186,6 +210,8 @@ def get_trainset(dataset_name: str, transform: transforms.Compose) -> Dataset:
         dataset = IndexRESISC45(root=DATA_DIR, split='train_val', transforms=transform)
     elif dataset_name == 'MNIST':
         dataset = IndexMNIST(root=DATA_DIR, train=True, transform=transform, download=True)
+    elif dataset_name == 'ImageNet':
+        dataset = IndexImageNet(root=DATA_DIR, train=True, transform=transform, download=True)
     else:
         raise NotImplementedError(f"Trainset '{dataset_name}' is not supported")
     return dataset
@@ -203,6 +229,8 @@ def get_testset(dataset_name: str, transform: transforms.Compose) -> Dataset:
         testset = IndexRESISC45(root=DATA_DIR, split='test', transforms=transform)
     elif dataset_name == 'MNIST':
         testset = IndexMNIST(root=DATA_DIR, train=False, transform=transform, download=True)
+    elif dataset_name == 'ImageNet':
+        dataset = IndexImageNet(root=DATA_DIR, train=False, transform=transform, download=True)
     else:
         raise NotImplementedError(f"Testset '{dataset_name}' is not supported")
     return testset
@@ -395,6 +423,8 @@ def get_num_classes(dataset_name: str) -> int:
         num_classes = 45
     elif dataset_name == 'MNIST':
         num_classes = 10
+    elif dataset_name == 'ImageNet':
+        num_classes = 1000
     else:
         raise NotImplementedError(f'Dataset {dataset_name} is not supported.')
 

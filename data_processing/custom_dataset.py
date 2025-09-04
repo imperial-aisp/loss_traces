@@ -33,6 +33,19 @@ class IndexCIFAR100(torchvision.datasets.CIFAR100):
         if self.target_transform is not None:
             target = self.target_transform(target)
         return img, target, index
+    
+class IndexImageNet(torchvision.datasets.ImageNet):
+    def __getitem__(self, index):
+        img, target = self.data[index], self.targets[index]
+
+        img = Image.fromarray(img)
+
+        if self.transform is not None:
+            img = self.transform(img)
+
+        if self.target_transform is not None:
+            target = self.target_transform(target)
+        return img, target, index
 
 class IndexCINIC10(torchvision.datasets.VisionDataset):
     classes=["airplane",
