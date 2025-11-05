@@ -1,0 +1,9 @@
+name: ffcv3
+channels:
+  - conda-forge
+dependencies:
+  - python==3.12
+  - anaconda
+  - pip
+  - pip:
+    - -r file:/data/euodia/loss_traces/requirements.txt

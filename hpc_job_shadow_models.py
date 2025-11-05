@@ -1,0 +1,65 @@
+import os
+
+# Directory to save PBS scripts
+output_dir = "/home/euodia/rds/home/pbs_jobs/shadow_models"
+os.makedirs(output_dir, exist_ok=True)
+
+# Model configuration table (from your image)
+models = [
+    # Model,        Arch,         Batchsize, LR,     Weight Decay, Momentum, Epochs
+    ("RN-18",       "rn-18",      128,       0.1,    "1e-5",       0.9,      100),
+    ("RN-20",       "rn-20",      128,       0.1,    "1e-5",       0.9,      100),
+    ("WRN28-2",     "wrn28-2",    128,       0.1,    "5e-4",       0.9,      100),
+    ("WRN28-10",    "wrn28-10",   128,       0.1,    "5e-4",       0.9,      100),
+    ("WRN40-4",     "wrn40-4",    128,       0.1,    "5e-4",       0.9,      100),
+    ("DenseNet121", "densenet121",128,       0.1,  "5e-4",       0.9,      100),
+    ("MobileNetv2", "mobilenetv2",128,       0.1,  "5e-4",       0.9,      100),
+    ("VGG11",       "vgg11",      128,       0.01,   "5e-4",       0.9,      100),
+    ("VGG16",       "vgg16",      128,       0.01,   "5e-4",       0.9,      100),
+]
+
+
+num_shadows = 64
+chunk_size = 8
+dataset = "CINIC10"
+
+pbs_template = """#!/bin/bash
+#PBS -l select=1:ncpus=4:mem=6gb:ngpus=1
+#PBS -l walltime=6:30:00
+
+module load miniforge/3
+
+eval "$(~/miniforge3/bin/conda shell.bash hook)"
+conda activate venv2
+
+mkdir -p $TMPDIR/trained_models/
+mkdir -p $TMPDIR/losses/
+
+python3 $HOME/loss_traces/main.py --arch {arch} --gpu :0 --dataset {dataset} --seed 2546 --batchsize {batchsize} --lr {lr} --epochs {epochs} --checkpoint --augment --weight_decay {weight_decay} --momentum {momentum} --exp_id {exp_id} --shadow_count {num_shadows} --model_start {model_start} --model_stop {model_stop} --scheduler cosine
+
+cp -r $TMPDIR/trained_models $HOME/trained_models
+cp -r $TMPDIR/losses $HOME/losses
+"""
+
+for model, arch, batchsize, lr, weight_decay, momentum, epochs in models:
+    exp_id = f"{arch}_mdlvl_{dataset}_step_no_ffcv"
+    for chunk_start in range(0, num_shadows, chunk_size):
+        chunk_stop = min(chunk_start + chunk_size, num_shadows)
+        script_content = pbs_template.format(
+            arch=arch,
+            batchsize=batchsize,
+            lr=lr,
+            epochs=epochs,
+            weight_decay=weight_decay,
+            momentum=momentum,
+            exp_id=exp_id,
+            num_shadows=num_shadows,
+            model_start=chunk_start,
+            model_stop=chunk_stop,
+            dataset=dataset,
+        )
+        filename = f"hpc_job_{arch}_shadows_{chunk_start}_{chunk_stop}_{dataset}.pbs"
+        with open(os.path.join(output_dir, filename), "w") as f:
+            f.write(script_content)
+
+print(f"Generated {len(models) * (num_shadows // chunk_size)} PBS job scripts in '{output_dir}/'")
