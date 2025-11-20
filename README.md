@@ -139,6 +139,79 @@ The pipeline creates the following directory structure:
 {storage_dir}/{metric}_intermediate/ # Intermediate statistics for attacks
 ```
 
+## Simplified Attack Pipeline (Pre-Generated Logits)
+
+If you already have per-shadow-model logits generated (e.g., from a separate training pipeline), you can use the **simplified attack pipeline** to run LiRA, RMIA, and Attack-R without needing model training code or GPU access.
+
+### Quick Start
+
+```bash
+# Run all attacks on pre-generated logits
+python -m loss_traces.simple_attacks \
+    --experiment_dir /path/to/experiment \
+    --labels_path labels.npy \
+    --attacks all \
+    --plot \
+    --output_plot roc_curves.pdf
+```
+
+### Requirements
+
+Your experiment directory must contain:
+- `keep_indices.npy`: Boolean array `[num_samples, num_shadow_models]` indicating training membership
+- `model_0/logits/logits.npy`, `model_1/logits/logits.npy`, ...: Per-shadow-model logits with shape `[N, A, C]`
+
+Where:
+- **N** = number of samples
+- **A** = number of augmentations per sample
+- **C** = number of classes
+
+### Features
+
+✅ No model training code required
+✅ No GPU required for inference
+✅ Fast score computation (~seconds for 256 shadow models)
+✅ Supports LiRA, RMIA, and Attack-R
+✅ Generates ROC curves and analysis
+
+### Documentation
+
+See [SIMPLIFIED_ATTACKS.md](SIMPLIFIED_ATTACKS.md) for:
+- Detailed usage instructions
+- Expected directory structure
+- Programmatic API examples
+- Parameter tuning guide
+- Troubleshooting
+
+### Example Usage
+
+```python
+from loss_traces.simple_attacks import SimplifiedAttackPipeline
+import numpy as np
+
+# Load labels
+labels = np.load('labels.npy')
+
+# Initialize pipeline
+pipeline = SimplifiedAttackPipeline(
+    experiment_dir='/path/to/experiment',
+    labels=labels
+)
+
+# Run all attacks
+results = pipeline.run_all_attacks(target_model_id=0)
+
+# Print AUC scores
+print(f"LiRA AUC: {results['lira']['auc']:.4f}")
+print(f"RMIA AUC: {results['rmia']['auc']:.4f}")
+print(f"Attack-R AUC: {results['attackr']['auc']:.4f}")
+
+# Generate ROC curves
+pipeline.plot_roc_curves(results, output_path='roc_curves.pdf')
+```
+
+See `scripts/run_simplified_attacks_example.py` for a complete example with vulnerable sample analysis.
+
 ## Analysis
 
 We provide the notebooks reproducing the core claims and figures from the paper in `notebooks/`.
