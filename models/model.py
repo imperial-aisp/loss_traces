@@ -2,15 +2,13 @@ import os
 from typing import Tuple
 
 import torch
-from opacus.validators import ModuleValidator
 from torch.nn import Module
-from torchvision.models import resnet18, vgg11
+from torchvision.models import ViT_B_16_Weights, resnet18, vgg11, vit_b_16    
 
 from config import MODEL_DIR
 from models.simple_convnet import Net
 
 
-## TODO: Remove irrelevant models + possibly the "part_to_train" convention if we're not using it
 class ModelLoader:
     @classmethod
     def _load_simple_convnet(cls, num_classes: int) -> Net:
@@ -21,7 +19,6 @@ class ModelLoader:
     @classmethod
     def _load_resnet18(cls, num_classes: int) -> Tuple[Module, Module]:
         model = resnet18(num_classes=num_classes)
-        model = ModuleValidator.fix(model)
         return model
 
     @classmethod
@@ -39,15 +36,14 @@ class ModelLoader:
     def _load_wide_resnet(cls, num_classes: int) -> Module:
         from models.wide_resnet import WideResNet
         model = WideResNet(28, num_classes, 2)
-        model = ModuleValidator.fix(model)
         return model
-    
+
     @classmethod
     def _load_even_wide_resnet_28_10(cls, num_classes: int) -> Module:
         from models.wide_resnet import WideResNet
         model = WideResNet(28, num_classes, 10)
         return model
-        
+
     @classmethod
     def _load_wide_resnet_40_2(cls, num_classes: int) -> Module:
         from models.wide_resnet import WideResNet
@@ -59,7 +55,46 @@ class ModelLoader:
         from models.wide_resnet import WideResNet
         model = WideResNet(40, num_classes, 4)
         return model
-    
+
+    @classmethod
+    def _load_vgg16(cls, num_classes: int) -> Module:
+        from torchvision.models import vgg16
+        model = vgg16(num_classes=num_classes)
+        return model
+
+    @classmethod
+    def _load_densenet121(cls, num_classes: int) -> Module:
+        from torchvision.models import densenet121
+        model = densenet121(num_classes=num_classes)
+        return model
+
+    @classmethod
+    def _load_mobilenet_v2(cls, num_classes: int) -> Module:
+        from torchvision.models import mobilenet_v2
+        model = mobilenet_v2(num_classes=num_classes)
+        return model
+
+    def load_pretrained_vit(cls, num_classes: int) -> Module:
+        model = vit_b_16(weights=ViT_B_16_Weights.IMAGENET1K_V1)
+        
+        return model
+
+    @classmethod
+    def _load_vit_b_16(cls, num_classes: int) -> Module:
+        from torchvision.models import vit_b_16, ViT_B_16_Weights
+        from torch import nn
+        weights = ViT_B_16_Weights.IMAGENET1K_V1
+        model = vit_b_16(weights=weights)
+        in_features = model.heads.head.in_features
+        model.heads.head = nn.Linear(in_features, num_classes)
+
+        for param in model.parameters():
+            param.requires_grad = False
+        for param in model.heads.head.parameters():
+            param.requires_grad = True
+
+        return model
+
     # Mapping of architecture names to their corresponding loader methods
     _ARCH_LOADERS = {
         'simple_convnet': _load_simple_convnet,
@@ -69,7 +104,11 @@ class ModelLoader:
         'wrn28-2': _load_wide_resnet,
         'wrn28-10': _load_even_wide_resnet_28_10,
         'wrn40-2': _load_wide_resnet_40_2,
-        'wrn40-4': _load_wide_resnet_40_4
+        'wrn40-4': _load_wide_resnet_40_4,
+        'vgg16': _load_vgg16,
+        'densenet121': _load_densenet121,
+        'mobilenetv2': _load_mobilenet_v2,
+        'vit-b-16': _load_vit_b_16
     }
 
     @classmethod

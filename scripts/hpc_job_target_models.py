@@ -1,0 +1,73 @@
+import os
+
+# Directory to save PBS scripts
+output_dir = "/home/euodia/rds/home/pbs_jobs/target_models"
+dataset = "CIFAR100"
+os.makedirs(output_dir, exist_ok=True)
+
+
+# Model configuration table (from your image)
+models = [
+    # Model,        Arch,         Batchsize, LR,     Weight Decay, Momentum, Epochs
+    ("RN-18",       "rn-18",      256,       0.1,    "5e-4",       0.9,      200),
+    ("RN-20",       "rn-20",      256,       0.1,    "1e-5",       0.9,      200),
+    ("WRN28-2",     "wrn28-2",    256,       0.1,    "5e-4",       0.9,      100),
+    ("WRN28-10",    "wrn28-10",   256,       0.1,    "5e-4",       0.9,      100),
+    ("WRN40-4",     "wrn40-4",    256,       0.1,    "5e-4",       0.9,      100),
+    ("DenseNet121", "densenet121",256,       0.1,  "5e-4",       0.9,      200),
+    ("MobileNetv2", "mobilenetv2",256,       0.1,  "5e-4",       0.9,      200),
+    ("VGG11",       "vgg11",      256,       0.01,   "5e-4",       0.9,      200),
+    ("VGG16",       "vgg16",      256,       0.01,   "5e-4",       0.9,      200),
+]
+
+#MNIST
+# models = [
+#     # Model,        Arch,         Batchsize, LR,     Weight Decay, Momentum, Epochs
+#     ("RN-18",       "rn-18",      256,       0.1,    "1e-5",       0.9,      50),
+#     ("RN-20",       "rn-20",      256,       0.1,    "1e-5",       0.9,      50),
+#     ("WRN28-2",     "wrn28-2",    256,       0.1,    "5e-4",       0.9,      50),
+#     ("WRN28-10",    "wrn28-10",   256,       0.1,    "5e-4",       0.9,      50),
+#     ("WRN40-4",     "wrn40-4",    256,       0.1,    "5e-4",       0.9,      50),
+#     ("DenseNet121", "densenet121",256,       0.1,  "5e-4",       0.9,      50),
+#     ("MobileNetv2", "mobilenetv2",256,       0.1,  "5e-4",       0.9,      50),
+#     ("VGG11",       "vgg11",      256,       0.01,   "5e-4",       0.9,      50),
+#     ("VGG16",       "vgg16",      256,       0.01,   "5e-4",       0.9,      50),
+# ]
+
+
+pbs_template = """#!/bin/bash
+#PBS -l select=1:ncpus=4:mem=4gb:ngpus=1
+#PBS -l walltime=00:40:00
+
+module load miniforge/3
+
+eval "$(~/miniforge3/bin/conda shell.bash hook)"
+conda activate venv2
+
+mkdir -p $TMPDIR/trained_models/
+mkdir -p $TMPDIR/losses/
+
+python3 $HOME/loss_traces/main.py --arch {arch} --track_computed_loss --gpu :0 --dataset {dataset} --seed 2546 --batchsize {batchsize} --lr {lr} --epochs {epochs} --checkpoint --augment --weight_decay {weight_decay} --momentum {momentum} --exp_id {exp_id} --scheduler cosine
+
+
+cp -r $TMPDIR/trained_models $HOME/trained_models
+cp -r $TMPDIR/losses $HOME/losses
+"""
+
+for model, arch, batchsize, lr, weight_decay, momentum, epochs in models:
+    exp_id = f"{arch}_mdlvl_{dataset}_step_no_ffcv"
+    script_content = pbs_template.format(
+        arch=arch,
+        batchsize=batchsize,
+        lr=lr,
+        epochs=epochs,
+        weight_decay=weight_decay,
+        momentum=momentum,
+        exp_id=exp_id,
+        dataset=dataset
+    )
+    filename = f"hpc_job_{arch}_target_{dataset}.pbs"
+    with open(os.path.join(output_dir, filename), "w") as f:
+        f.write(script_content)
+
+print(f"Generated {len(models)} PBS job scripts in '{output_dir}/'")

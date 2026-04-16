@@ -5,13 +5,12 @@ from typing import Literal, Optional
 
 import numpy as np
 import pandas as pd
-import torch
 from scipy.stats import stats
 from sklearn import metrics
 from matplotlib import pyplot as plt
 from sklearn.metrics import auc, confusion_matrix, roc_auc_score
 
-from config import MODEL_DIR, STORAGE_DIR, MY_STORAGE_DIR, MY_SECONDARY_STORAGE_DIR
+from config import MODEL_DIR, STORAGE_DIR, MY_STORAGE_DIR
 
 
 def _is_default_index(df: pd.DataFrame) -> bool:
@@ -35,6 +34,7 @@ def get_reduced_data(
         path: str,
         first: Optional[int] = None,
         last: Optional[int] = None,
+        logit_scale: bool = False,
         reduction: Literal['mean', 'slope', 'iqr', 'mid-end', 'delta/mid',
         'reduce-by-x', 'norm1', 'norm2', 'norm3', 'norm4', 'inf'] = None
 ) -> pd.Series:
@@ -75,7 +75,9 @@ def get_reduced_data(
 
     # Select columns based on first and last parameters
     traces = _select_columns(df, first, last)
-
+    if logit_scale:
+        p = np.exp(-traces)
+        traces = np.log(p / ((1 - p)+ 1e-64))
     # Apply the specified reduction method
     return _apply_reduction(traces, reduction)
 
@@ -163,19 +165,22 @@ def _reduction_reduce_by_x(traces: pd.DataFrame) -> pd.Series:
 
 
 def get_trace_reduction(exp_id: str, target_id: str = None, first: int = None, last: int = None, trace_type="losses", reduction="mean"):
-    STORAGE_DIR = '/home/joseph/rds/home/'
     base_name = exp_id + '_' + target_id if target_id else exp_id
     path = os.path.join(STORAGE_DIR, trace_type, base_name + '.pq')
 
     return get_reduced_data(path, first, last, reduction=reduction)
 
 
-def get_lira_scores(exp_id: str, target_id: str = 'target'):
-    return pd.read_csv(os.path.join(MY_STORAGE_DIR, 'lira_scores', exp_id + '_' + target_id))
+def get_lira_scores(exp_id: str, target_id: str = 'target', return_full_df=True):
+
+    df = pd.read_csv(os.path.join(STORAGE_DIR, 'lira_scores', exp_id + '_' + target_id))
+    if return_full_df:
+        return df
+    return df['lira_score'].sort_index()
 
 
 def get_attackr_scores(exp_id: str, target_id: str = 'target', return_full_df=False):
-    path = [f for f in glob(f'{MY_STORAGE_DIR}/attackr_perc_scores/{exp_id}_{target_id}')][0]
+    path = f'{STORAGE_DIR}/attackr_scores/{exp_id}_{target_id}'
 
     try:
         data = pd.read_csv(path)
@@ -185,7 +190,7 @@ def get_attackr_scores(exp_id: str, target_id: str = 'target', return_full_df=Fa
         if return_full_df:
             return data
         else:
-            return data[attack_score].sort_index()
+            return 1-data[attack_score].sort_index()
     except Exception as e:
         print(e)
 
@@ -201,7 +206,6 @@ def plot_attackr_roc(exp_id: str, target_id: str = 'target', alphas=np.logspace(
             path = [f for f in glob(f'{MY_STORAGE_DIR}/attackr_{alpha}_*/{exp_id}_{target_id}')][0]
             data = pd.read_csv(path)
 
-            # data['pred'] = data.apply(lambda x: 1 if x[f"attackr_{str(alpha)}_score"] <= x["thresholds"] else 0, axis=1)
             y_eval = data['target_trained_on'].astype(int)
             y_pred = data['preds']
             tn, fp, fn, tp = confusion_matrix(y_eval, y_pred).ravel()
@@ -235,7 +239,7 @@ def plot_attackr_roc(exp_id: str, target_id: str = 'target', alphas=np.logspace(
          print(e)
 
 def get_rmia_scores(exp_id: str, target_id: str = 'target', return_full_df=False):
-    path = [f for f in glob(f'{MY_STORAGE_DIR}/rmia_2.0_scores/{exp_id}_{target_id}')][0]
+    path = f'{STORAGE_DIR}/rmia_2.0_new_scores/{exp_id}_{target_id}'
 
     try:
         df = pd.read_csv(path)
@@ -248,9 +252,6 @@ def get_rmia_scores(exp_id: str, target_id: str = 'target', return_full_df=False
          print(e)
 
 def print_overall_tpr_at_fpr(df: pd.DataFrame, target_col="lira_score"):
-    if target_col == "attackr_score":
-        # df = df.sort_values(target_col, ascending=True)
-        df[target_col] =  1-df[target_col]
     fpr, tpr, _thresholds = metrics.roc_curve(df['target_trained_on'], df[target_col], drop_intermediate=False)
     plt.plot(fpr, tpr)
     plt.xlim(left=0)
@@ -283,23 +284,3 @@ def create_bins(df: pd.DataFrame, bins: int = 100, bin_separately: bool = True, 
         result = pd.qcut(df[binning_col], bins, labels=False)
 
     return result
-
-
-
-if __name__ == "__main__":
-    # main()6
-    exp_id = "wrn28-2_CIFAR10"
-    # exp_id = "rn-20_CIFAR10"
-    # exp_id = "WRN28_10_CIFAR100"
-    # exp_id =  "WRN28_2_CINIC10"
-    df = get_lira_scores(exp_id)
-    # df["rmia_score"] = get_rmia_scores(exp_id)
-    # df["attackr_score"] = get_attackr_scores(exp_id)
-    # plt.figure()
-    # # print_overall_tpr_at_fpr(df, "lira_score")
-    # # print_overall_tpr_at_fpr(df, "rmia_score")
-    # print_overall_tpr_at_fpr(df, "attackr_score")
-    # plt.show()
-    # plot_attackr_roc(exp_id)
-    # plt.show()
-    get_trace_reduction(exp_id)

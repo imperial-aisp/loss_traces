@@ -3,6 +3,8 @@ import torchvision
 import os
 from PIL import Image
 
+from config import CINIC_10_PATH, IMAGENET_PATH
+
 
 class IndexCIFAR10(torchvision.datasets.CIFAR10):
     def __getitem__(self, index):
@@ -31,7 +33,45 @@ class IndexCIFAR100(torchvision.datasets.CIFAR100):
         if self.target_transform is not None:
             target = self.target_transform(target)
         return img, target, index
+    
+class IndexImageNet(torchvision.datasets.VisionDataset):
+    def __init__(self, 
+                 root: str = '',
+                 split: str = 'train',
+                 transform = None):
+        
+        super().__init__(root, transform=transform, target_transform=None)
+        self.data = torchvision.datasets.ImageFolder(os.path.join(IMAGENET_PATH, split))
 
+    def __getitem__(self, index):
+        img, target = self.data[index]
+        # print(target)
+
+        if self.transform is not None:
+            img = self.transform(img)
+
+        if self.target_transform is not None:
+            target = self.target_transform(target)
+        return img, target, index
+    
+    def __len__(self):
+        return len(self.data)
+
+class IndexMNIST(torchvision.datasets.MNIST):
+    def __getitem__(self, index):
+        img, target = self.data[index].numpy(), self.targets[index]
+
+        # doing this so that it is consistent with all other datasets
+        # to return a PIL Image
+        img = Image.fromarray(img)
+
+        if self.transform is not None:
+            img = self.transform(img)
+
+        if self.target_transform is not None:
+            target = self.target_transform(target)
+        return img, int(target), index
+        
 class IndexCINIC10(torchvision.datasets.VisionDataset):
     classes=["airplane",
      "automobile",
@@ -52,7 +92,7 @@ class IndexCINIC10(torchvision.datasets.VisionDataset):
 
         super().__init__(root, transforms=None, transform=None, target_transform=None)
         self.transform = transform
-        self.data = torchvision.datasets.ImageFolder(os.path.join('/scratch/joseph/data', 'cinic-10', partition)) # TODO
+        self.data = torchvision.datasets.ImageFolder(os.path.join(CINIC_10_PATH, 'cinic-10', partition))
 
     def __getitem__(self, index):
         img, target = self.data[index]

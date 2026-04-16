@@ -1,26 +1,30 @@
 import argparse
 import os
-import random
-import sys
 import time
 from dataclasses import dataclass
 from typing import List, Tuple, Dict, Optional
 from pathlib import Path
+import sys
 
 import numpy as np
+import opacus
 import pandas as pd
 import scipy
+from opacus import GradSampleModule
+from opacus.validators import ModuleValidator
 from scipy import stats
 import torch
-from sklearn.metrics import roc_auc_score
+from sklearn import metrics
 from torch.nn import Module
 from torch.utils.data import Subset, DataLoader
 
 from config import MODEL_DIR, STORAGE_DIR
 from data_processing.data_processing import get_no_shuffle_train_loader, get_num_classes
+from main import set_seed
 from models.model import load_model
 
-MODEL_DIR = '/home/joseph/rds/home/trained_models'
+# STORAGE_DIR = "/data/euodia/"
+# MODEL_DIR = "/home/euodia/rds/home/old_models"
 
 @dataclass
 class AttackConfig:
@@ -30,11 +34,14 @@ class AttackConfig:
     arch: str
     dataset: str
     attack: str
-    n_shadows: Optional[int]
+    n_shadows: Optional[int] = None
+    shadow_seed: Optional[int] = None
+    offline: Optional[str] = None
     augment: bool =  False
     batchsize: int = 500
     num_workers: int = 8
     gpu: str = ''
+    compute_intermediate: bool = False
 
 
 class ModelConfidenceExtractor:
@@ -46,8 +53,7 @@ class ModelConfidenceExtractor:
         return self._get_metrics(model, device, loader, metrics=["target_logits"])[3]
     def get_losses(self,  model: Module, device: torch.device, loader: DataLoader):
         return self._get_metrics(model, device, loader, metrics=["losses"])[0]
-    # def get_all_metrics(self, model: Module, device: torch.device, loader: DataLoader):
-    #     return self._get_metrics(model, device, loader, metrics=["losses", "logits", "scaled_logits"])
+
 
     @staticmethod
     def _get_metrics(model: Module, device: torch.device, loader: DataLoader, metrics=["losses", "logits", "scaled_logits"]) -> List[float]:
@@ -128,7 +134,46 @@ class MembershipInferenceAttack:
             get_num_classes(self.config.dataset)
         ).to(self.device)
 
+
         return model, attack_loaders
+    
+    def _is_dp_model_needed(self, hyperparameters: Dict) -> bool:
+        """Determine if the model needs DP compatibility."""
+        return (hyperparameters["private"] or
+                hyperparameters["clip_norm"] is not None or
+                hyperparameters["noise_multiplier"] is not None)
+    
+    def _convert_to_dp_model(self, model: Module) -> Module:
+        """Convert a model to a DP-compatible model."""
+
+        if not isinstance(model, opacus.GradSampleModule):
+            model = ModuleValidator.fix(model)
+            model = GradSampleModule(model)
+
+        return model
+        
+    def _load_model_with_dp_check(self, model_path, strict=True):
+        """Load a model with DP compatibility check.
+        
+        Args:
+            model_path: Path to the saved model
+            strict: Whether to use strict loading for state_dict
+            
+        Returns:
+            Tuple containing:
+            - Model state after loading
+            - Training indices from the saved model
+        """
+        saves = torch.load(model_path, map_location=self.device, weights_only=False)
+        
+        # Check if DP model is needed
+        if self._is_dp_model_needed(saves['hyperparameters']):
+            self.model = self._convert_to_dp_model(self.model)
+        
+        # Load state dictionary
+        self.model.load_state_dict(saves['model_state_dict'], strict=strict)
+        
+        return self.model, saves['trained_on_indices']
 
     def _collect_shadow_model_data(self, metrics=["losses", "logits", "scaled_logits"]) -> Tuple[
         Dict[str, List[List[float]]], List[List[int]]]:
@@ -155,8 +200,9 @@ class MembershipInferenceAttack:
             if not model_path.is_file():
                 break
 
-            saves = torch.load(model_path, map_location=self.device)
-            self.model.load_state_dict(saves['model_state_dict'])
+            # Load model with DP check
+            self.model, indices = self._load_model_with_dp_check(model_path)
+            shadow_train_indices.append(indices)
 
             for i, loader in enumerate(self.attack_loaders):
                 res = self.extractor._get_metrics(
@@ -172,7 +218,6 @@ class MembershipInferenceAttack:
                     if value:  # Only store non-empty results
                         shadow_metrics[metric_name][i].append(value)
 
-            shadow_train_indices.append(saves['trained_on_indices'])
             print(f"Computed metrics for shadow {shadow_idx}")
             shadow_idx += 1
 
@@ -197,13 +242,26 @@ class MembershipInferenceAttack:
                 target_dict = sample_in_confs if in_trained else sample_out_confs
                 target_dict[idx].append(conf)
 
+        in_var, out_var, in_means, out_means = self.compute_metrics(sample_in_confs, sample_out_confs, len(shadow_confs))
+
+        return {
+            'in_conf': sample_in_confs,
+            'out_conf': sample_out_confs,
+            'in_var': in_var,
+            'out_var': out_var,
+            'in_means': in_means,
+            'out_means': out_means
+        }
+
+    def compute_metrics(self, sample_in_confs, sample_out_confs, n_shadows):
+
         if self.config.augment:
             f = lambda x: np.cov(x, rowvar=False)
         else:
             f = np.var
 
         # Compute statistics
-        if len(shadow_confs) >= 64:
+        if n_shadows >= 64:
             in_var = [f(confs) for confs in sample_in_confs.values()]
             out_var = [f(confs) for confs in sample_out_confs.values()]
         else:
@@ -215,23 +273,37 @@ class MembershipInferenceAttack:
         in_means = [np.mean(confs, axis=0) for confs in sample_in_confs.values()]
         out_means = [np.mean(confs, axis=0) for confs in sample_out_confs.values()]
 
-        return {
-            'in_conf': sample_in_confs,
-            'out_conf': sample_out_confs,
-            'in_var': in_var,
-            'out_var': out_var,
-            'in_means': in_means,
-            'out_means': out_means
-        }
+        return in_var, out_var, in_means, out_means
+
+    def select_subset_shadow_metrics(self, stats_df):
+        if self.config.n_shadows:
+            if self.config.shadow_seed:
+                np.random.seed(self.config.shadow_seed)
+
+            selected_idx = np.random.choice(range(len(stats_df['in_conf'][0])), self.config.n_shadows, replace=False)
+            in_conf =  {key: [stats_df['in_conf'][key][idx] for idx in selected_idx] for key in stats_df['in_conf']}
+            out_conf = {key: [stats_df['out_conf'][key][idx] for idx in selected_idx] for key in stats_df['out_conf']}
+
+            if self.config.offline:
+                n = self.config.n_shadows
+            else:
+                n = self.config.n_shadows*2
+            in_var, out_var, in_means, out_means = self.compute_metrics(in_conf, out_conf, n)
+        else:
+            in_var, out_var, in_means, out_means = stats_df['in_var'], stats_df['out_var'], stats_df['in_means'], stats_df['out_means']
+        return in_var, out_var, in_means, out_means
 
     def save_intermediate_results(self, stats: Dict, output_dir: str = 'logits_intermediate'):
         """Save intermediate statistical results."""
         save_dir = Path(STORAGE_DIR) / output_dir
+        if self.config.checkpoint:
+            save_dir = save_dir / f'checkpoint_before_{self.config.checkpoint}'
         save_dir.mkdir(parents=True, exist_ok=True)
 
         file_name = self.config.exp_id
-        if self.config.checkpoint:
-            file_name += f'_checkpoint_after_{self.config.checkpoint}'
+
+        if self.config.target_id:
+            file_name = file_name + "_" + self.config.target_id
 
         torch.save(stats, os.path.join(save_dir, f'{file_name}.pt'))
 
@@ -270,14 +342,21 @@ class MembershipInferenceAttack:
 
         file_name = self.config.exp_id
         if self.config.checkpoint:
-            file_name += f'_checkpoint_after_{self.config.checkpoint}'
+            stats_dir = stats_dir / f'checkpoint_before_{self.config.checkpoint}'
+        
+        if self.config.target_id:
+            file_name = file_name + "_" + self.config.target_id
 
         stats_path = stats_dir / f'{file_name}.pt'
 
-        if not stats_path.exists():
-            raise FileNotFoundError(f"No intermediate results found at {stats_path}")
+        print(stats_path)
 
-        return torch.load(stats_path)
+        # Compute intermediate results if they don't exist
+        if not stats_path.exists():
+            print(f"No intermediate results found at {stats_path}. Computing intermediate results...")
+            self.compute_intermediate_results()
+
+        return torch.load(stats_path, weights_only=False)
 
     def _save_attack_results(self, scores: List[float], target_trained_on: List[int], output_dir: str, **kwargs):
         """Save attack results in CSV format with membership indicators."""
@@ -297,18 +376,16 @@ class MembershipInferenceAttack:
 
         # Create save directory
         save_dir = Path(STORAGE_DIR) / f"{output_dir}_scores"
+
+        if self.config.checkpoint:
+            save_dir = save_dir / f'checkpoint_before_{self.config.checkpoint}'
         save_dir.mkdir(parents=True, exist_ok=True)
 
         # Generate result filename
-        result_name = (f'{self.config.exp_id}_{self.config.target_id}' if self.config.checkpoint is None
-                       else f'{self.config.exp_id}_checkpoint_before_{self.config.checkpoint}_{self.config.target_id}')
+        result_name = f'{self.config.exp_id}_{self.config.target_id}'
 
         # Handle file collisions
         fullpath = save_dir / result_name
-        # if fullpath.exists():
-        #     print("RESULTS EXIST BUT NOT OVERWRITING", file=sys.stderr)
-        # while fullpath.exists():
-        #     fullpath = Path(str(fullpath) + "_")
 
         # Save results
         results = pd.DataFrame({
@@ -321,19 +398,36 @@ class MembershipInferenceAttack:
             extra =  pd.DataFrame(kwargs)
             results = pd.concat([results, extra], axis=1)
 
+        if self.config.offline:
+            fullpath = Path(str(fullpath) + f"_offline")
+        if self.config.n_shadows:
+            fullpath = Path(str(fullpath) + f"_{self.config.n_shadows}")
+
+        # if fullpath.exists():
+        #     print("RESULTS EXIST BUT NOT OVERWRITING", file=sys.stderr)
+        # while fullpath.exists():
+        #     fullpath = Path(str(fullpath) + "_")
+
+        print("Attack AUC:", metrics.roc_auc_score(bools, scores))
+        fpr, tprs, _thresholds = metrics.roc_curve(bools, scores, drop_intermediate=False)
+        tpr =  tprs[np.where(fpr<=0.001)[0][-1]]
+        print("Attack TPR:", tpr)
+        print(fullpath)
         results.to_csv(fullpath)
+
+        return results
 
 
 class LiRAAttack(MembershipInferenceAttack):
     def run(self):
         """Execute LiRA (Likelihood Ratio Attack)."""
-        # Load target model
-        saves = torch.load(self.model_dir / self.config.target_id, map_location=self.device)
-        self.model.load_state_dict(saves['model_state_dict'])
-        target_indices = saves['trained_on_indices']
+        # Load target model with DP check
+        self.model, target_indices = self._load_model_with_dp_check(
+            self.model_dir / self.config.target_id, 
+            strict=False
+        )
 
         # Get target model confidences
-        # target_confs = self.extractor.get_scaled_logits(self.model, self.device, self.attack_loaders)
         target_confs = [self.extractor.get_scaled_logits(self.model, self.device, loader) for loader in self.attack_loaders]
         target_confs = np.array(target_confs).T
 
@@ -341,80 +435,109 @@ class LiRAAttack(MembershipInferenceAttack):
         stats_df = self._load_intermediate_stats("scaled_logits")
 
         # Compute LiRA scores
-        lira_scores = self._compute_lira_scores(target_confs, stats_df)
+        lira_scores = self._compute_lira_scores(target_confs, stats_df, self.config.offline)
 
         # Save results
-        self._save_attack_results(lira_scores, target_indices, 'lira')
+        results = self._save_attack_results(lira_scores, target_indices, 'lira')
+        return results
 
-    def _compute_lira_scores(self, target_confs: List[float], stats_df: pd.DataFrame) -> List[float]:
+    def _compute_lira_scores(self, target_confs: List[float], stats_df: pd.DataFrame, offline) -> List[float]:
         """Compute LiRA scores using statistical analysis."""
 
+        in_var, out_var, in_means, out_means = self.select_subset_shadow_metrics(stats_df)
         scores = []
+
         if self.config.augment:
             for i, conf in enumerate(target_confs):
-                l = scipy.stats.multivariate_normal.pdf(conf, mean=stats_df['in_means'][i],
-                                                        cov=stats_df['in_var'][i],  allow_singular=True) + 1e-64  # TODO
-                r = scipy.stats.multivariate_normal.pdf(conf, mean=stats_df['out_means'][i], cov=stats_df['out_var'][i],  allow_singular=True) + 1e-64
-                score = l / r
+                if offline:
+                    r = scipy.stats.multivariate_normal(mean=out_means[i], cov=out_var[i])
+                    score = r.cdf(conf)
+                else:
+                    r = scipy.stats.multivariate_normal.pdf(conf, mean=out_means[i], cov=out_var[i],
+                                                        allow_singular=True) + 1e-64
+                    l = scipy.stats.multivariate_normal.pdf(conf, mean=in_means[i],cov=in_var[i],  allow_singular=True) + 1e-64
+                    score = l / r
                 scores.append(score)
         else:
-            stats_df['in_std'] = np.sqrt(stats_df['in_var'])
-            stats_df['out_std'] = np.sqrt(stats_df['out_var'])
+            in_std = np.sqrt(in_var)
+            out_std = np.sqrt(out_var)
+
             for i, conf in enumerate(target_confs):
-                l = scipy.stats.norm.pdf(conf, loc=stats_df['in_means'][i], scale=stats_df['in_std'][i],  allow_singular=True) + 1e-64  # TODO
-                r = scipy.stats.norm.pdf(conf, loc=stats_df['out_means'][i], scale=stats_df['out_std'][i],  allow_singular=True) + 1e-64
-                score = l / r
-                scores.append(score)
+                if offline:
+                    z_score = (conf - out_means[i]) / out_std[i]
+                    score = 1 - stats.norm.cdf(z_score)
+                else:
+                    l = scipy.stats.norm.pdf(conf, loc=in_means[i], scale=in_std[i]) + 1e-64
+                    r = scipy.stats.norm.pdf(conf, loc=out_means[i], scale=out_std[i]) + 1e-64
+                    score = l / r
+                scores.append(score[0])
 
         return scores
 
 
-## TODO: They do a thingy to compute value of gamma with a holdout set. Set to 2 currently since thats what the paper uses
 class RMIAAttack(MembershipInferenceAttack):
     def run(self, gamma: float = 2.0):
-        """Execute RMIA (Relative Membership Inference Attack)."""
-        # Load target model
-        saves = torch.load(self.model_dir / self.config.target_id, map_location=self.device)
-        self.model.load_state_dict(saves['model_state_dict'])
-        target_indices = saves['trained_on_indices']
+        """Execute RMIA"""
+        # Load target model with DP check
+        self.model, target_indices = self._load_model_with_dp_check(
+            self.model_dir / self.config.target_id, 
+            strict=False
+        )
 
         # Get confidences and compute ratios
-        target_confs = self.extractor.get_logits(self.model, self.device, self.attack_loaders[0])
-        stats_df = self._load_intermediate_stats("logits")
+        target_confs = [self.extractor.get_target_logits(self.model, self.device, loader) for loader in self.attack_loaders]
+        stats_df = self._load_intermediate_stats("target_logits")
 
         # Compute RMIA scores
         rmia_scores = self._compute_rmia_scores(target_confs, target_indices, stats_df, gamma)
 
         # Save results
-        self._save_attack_results(rmia_scores, target_indices, f'rmia_{gamma}')
-        print("Finished training")
+        results = self._save_attack_results(rmia_scores, target_indices, f'rmia_{gamma}_2_aug')
+        return results
 
     def _compute_rmia_scores(self, target_confs: List[float], target_indices: List[int],
                              stats_df: pd.DataFrame, gamma: float) -> List[float]:
         """Compute RMIA scores using relative likelihood analysis."""
         test_indices = list(set(range(self.dataset_size)) - set(target_indices))
-        out_conf = [[x[0] for x in dists] for k, dists in stats_df['out_conf'].items()]
-        in_conf = [[x[0] for x in dists] for k, dists in stats_df['in_conf'].items()]
 
-        ratio_z = [target_confs[z] / np.mean(out_conf[z]) for z in test_indices]
+        in_conf = [[x[0] for x in dists] for k, dists in stats_df['in_conf'].items()]
+        out_conf = [[x[0] for x in dists] for k, dists in stats_df['out_conf'].items()]
+
+        if self.config.n_shadows:
+            if self.config.shadow_seed:
+                np.random.seed(self.config.shadow_seed)
+            selected_idx = np.random.choice(range(len(stats_df['in_conf'][0])), self.config.n_shadows, replace=False)
+
+            out_conf = [[c[i] for i in selected_idx] for c in out_conf]
+            in_conf = [[c[i] for i in selected_idx] for c in in_conf]
+
+        print(f"n_shadows={self.config.n_shadows}, in_confs={len(in_conf[0])}, out_confs={len(out_conf[0])}")
+
+        ratio_z = [target_confs[0][z] / np.mean(out_conf[z]) for z in test_indices]
 
         scores = []
 
-        for i, conf in enumerate(target_confs):
+        for i, conf in enumerate(zip(target_confs[0], target_confs[1])):
             pr_x = (np.sum(in_conf[i]) + np.sum(out_conf[i])) / (2 * len(out_conf[i]))
-            ratio_x = conf / pr_x
-            scores.append(sum((ratio_x / r_z) > gamma for r_z in ratio_z))
+            if self.config.augment:
+                ratio_x = [c / pr_x for c in conf]
+                # Count how many r_z values have majority of ratio_x values exceeding gamma threshold
+                score = sum(sum((r_x / r_z) > gamma for r_x in ratio_x) >= len(ratio_x)//2 for r_z in ratio_z)
+                scores.append(score)
+            else:
+                ratio_x = conf / pr_x
+                scores.append(sum((ratio_x / r_z) > gamma for r_z in ratio_z))
 
         return scores
 
-## TODO: There are point-calibrated thresholds. So each point has it's own and using roc_auc builtin won't work
 class AttackR(MembershipInferenceAttack):
-    def run(self, alphas=np.logspace(-5, 0, 100)):
+    def run(self):
         """Execute RMIA (Relative Membership Inference Attack)."""
-        # Load target model
-        saves = torch.load(self.model_dir / self.config.target_id, map_location=self.device)
-        self.model.load_state_dict(saves['model_state_dict'])
-        target_indices = saves['trained_on_indices']
+        # Load target model with DP check
+        self.model, target_indices = self._load_model_with_dp_check(
+            self.model_dir / self.config.target_id, 
+            strict=False
+        )
 
         # Get confidences and compute ratios
         target_confs = self.extractor.get_losses(self.model, self.device, self.attack_loaders[0])
@@ -422,7 +545,8 @@ class AttackR(MembershipInferenceAttack):
 
         # Save results
         attackr_scores, thresholds, preds = self._compute_attackr_scores(target_confs, target_indices, stats_df, 0)
-        self._save_attack_results(attackr_scores, target_indices, f'attackr_perc', thresholds=thresholds, preds=preds)
+        results = self._save_attack_results(attackr_scores, target_indices, f'attackr', thresholds=thresholds, preds=preds)
+        return results
 
     @staticmethod
     def inverse_quantile(data, value):
@@ -471,8 +595,7 @@ class AttackR(MembershipInferenceAttack):
 
     def _compute_attackr_scores(self, target_confs: List[float], target_indices: List[int],
                              stats_df: pd.DataFrame, alpha: List[float]) -> List[float]:
-        """Compute RMIA scores using relative likelihood analysis."""
-        # for alpha in alphas:
+
         train_thresholds = []
         train_percs = []
         preds = []
@@ -481,7 +604,12 @@ class AttackR(MembershipInferenceAttack):
 
         out_conf = [[x[0] for x in dists] for k,dists in stats_df['out_conf'].items()]
 
-        """The threshold is the alpha percentile of the point_loss_distribution. Percentile value is already normalised so we good"""
+        if self.config.n_shadows:
+            if self.config.shadow_seed:
+                np.random.seed(self.config.shadow_seed)
+            selected_idx = np.random.choice(range(len(stats_df['in_conf'][0])), self.config.n_shadows, replace=False)
+            out_conf = [[c[i] for i in selected_idx] for c in out_conf]
+
         for point_idx, point_loss_dist in enumerate(out_conf):
             threshold = threshold_func(alpha=alpha, distribution=point_loss_dist)
             perc = self.inverse_quantile(point_loss_dist, target_confs[point_idx])
@@ -499,7 +627,8 @@ def parse_args() -> AttackConfig:
     parser = argparse.ArgumentParser()
     parser.add_argument('--exp_id', type=str, required=True)
     parser.add_argument('--checkpoint', default=None)
-    parser.add_argument('--n_shadows', default=None)
+    parser.add_argument('--offline', action='store_true')
+    parser.add_argument('--n_shadows', type=int, default=None, nargs='?')
     parser.add_argument('--arch', type=str)
     parser.add_argument('--dataset', type=str)
     parser.add_argument('--batchsize', type=int, default=500)
@@ -507,6 +636,7 @@ def parse_args() -> AttackConfig:
     parser.add_argument('--num_workers', type=int, default=8)
     parser.add_argument('--gpu', default='', type=str)
     parser.add_argument('--attack', type=str, required=True, choices=['LiRA', 'RMIA', 'AttackR'])
+    parser.add_argument('--compute_intermediate', action='store_true')
 
     args = parser.parse_args()
 
@@ -515,14 +645,16 @@ def parse_args() -> AttackConfig:
     if args.checkpoint:
         model_dir = model_dir / f'checkpoint_before_{args.checkpoint}'
 
+    device = torch.device(f"cuda{args.gpu}" if torch.cuda.is_available() else "cpu")
     try:
-        saves = torch.load(model_dir / 'shadow_0')
+        saves = torch.load(model_dir / 'shadow_0', map_location=device)
         args.arch = args.arch or saves['arch']
         args.dataset = args.dataset or saves['dataset']
         args.augment = saves['hyperparameters']['augment']
     except Exception as e:
         print(f"Warning: Could not load all settings: {e}")
 
+    print(args)
     return AttackConfig(
         exp_id=args.exp_id,
         target_id=args.target_id,
@@ -531,30 +663,34 @@ def parse_args() -> AttackConfig:
         dataset=args.dataset,
         attack=args.attack,
         n_shadows=args.n_shadows,
-        ##TODO: Put back augmentation
+        offline=args.offline,
         augment=args.augment,
         batchsize=args.batchsize,
         num_workers=args.num_workers,
-        gpu=args.gpu
+        gpu=args.gpu,
+        compute_intermediate=args.compute_intermediate
     )
 
 
 def main():
     config = parse_args()
+    set_seed()
 
     # Initialize and run appropriate attack
     if config.attack == 'LiRA':
         attack = LiRAAttack(config)
     elif config.attack == "RMIA":
+        ##TODO: ADD AUGMENTATION
         attack = RMIAAttack(config)
-    else:  # RMIA
+    else: 
         attack = AttackR(config)
 
-    # Compute intermediate results if they don't exist
-    attack.compute_intermediate_results()
-    # attack.run()
-    # attack.run(alphas=np.logspace(-5, 0, 100))
-    # attack.run(alphas=np.linspace(0, 1, 100))
+    # if "rn-20" in config.exp_id:
+    if config.compute_intermediate:
+        attack.compute_intermediate_results()   
+        # attack.compute_intermediate_results()
+    attack.run()
+    print('\n==> Finished training')
 
 
 if __name__ == "__main__":
